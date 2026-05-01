@@ -1,0 +1,187 @@
+;; akl-shop — 쇼핑몰 (내부 운영용, PG 제외)
+;; FreeLang v11 | Port: 39020
+
+(define PORT 39020)
+(define KIMDB "http://localhost:40000/api/c")
+(define AUTH_URL "http://localhost:39000/api/auth/userinfo")
+(define SERVICE_NAME "akl-shop")
+
+(defn log-audit [$uid $action $resource $detail]
+  (http_post "http://localhost:39006/api/audit/internal/log"
+    (json_stringify {:_serviceKey "akl-service-2026"
+                     :_serviceId  SERVICE_NAME
+                     :actorId     $uid
+                     :action      $action
+                     :resource    $resource
+                     :detail      $detail})))
+
+(defn db-get [$col]
+  (let [[$res (http_get (str KIMDB "/" $col))]
+        [$body (json_parse (get $res "body"))]]
+    (or (get $body "data") [])))
+
+(defn db-post [$col $item]
+  (http_post (str KIMDB "/" $col)
+    (json_stringify {:data $item})))
+
+(defn dedupe [$items $key]
+  (let [[$m (reduce
+              (fn [$acc $item] (assoc $acc (get $item $key) $item))
+              {} $items)]]
+    (map (fn [$e] (get $e 1)) (map_entries $m))))
+
+(defn res-ok [$data] (server_json {:success true :data $data}))
+(defn res-err [$status $msg] (server_status $status {:success false :error $msg}))
+
+(defn get-uid [$req]
+  (let [[$auth (server_req_header $req "authorization")]]
+    (if (or (nil? $auth) (< (length $auth) 8))
+      nil
+      (let [[$token (substring $auth 7 (length $auth))]
+            [$res (http_get_bearer AUTH_URL $token)]
+            [$body (json_parse (get $res "body"))]]
+        (if (get $body "success")
+          (get (get $body "data") "userId")
+          nil)))))
+
+;; GET /health
+(defn handle-health [$req]
+  (server_json {:service "akl-shop" :status "ok" :version "1.0.0"}))
+
+;; ── 상품 ────────────────────────────────────────────────────────
+
+;; GET /api/shop/products — 공개 상품 목록 (인증 불필요)
+(defn handle-public-products [$req]
+  (let [[$all (dedupe (db-get "shop_products") "productId")]
+        [$active (filter (fn [$p] (= (get $p "status") "active")) $all)]]
+    (res-ok $active)))
+
+;; GET /api/shop/products/:id — 상품 상세
+(defn handle-get-product [$req]
+  (let [[$pid (server_req_param $req "id")]
+        [$all (dedupe (db-get "shop_products") "productId")]
+        [$prod (first (filter (fn [$p] (= (get $p "productId") $pid)) $all))]]
+    (cond
+      [(nil? $prod) (res-err 404 "상품을 찾을 수 없습니다")]
+      [true (res-ok $prod)])))
+
+;; POST /api/shop/products — 상품 등록 (인증 필요)
+(defn handle-create-product [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$body (json_parse (server_req_body $req))]
+            [$prod (assoc $body
+                     "productId" (str "sp-" (now_ms))
+                     "sellerId"  $uid
+                     "status"    "active"
+                     "stock"     (or (get $body "stock") 0)
+                     "createdAt" (now_iso))]]
+        (db-post "shop_products" $prod)
+        (log-audit $uid "create" (str "product/" (get $prod "productId")) (or (get $body "name") ""))
+        (res-ok $prod)))))
+
+;; ── 장바구니 ────────────────────────────────────────────────────
+
+;; GET /api/shop/cart
+(defn handle-get-cart [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$all (dedupe (db-get "shop_carts") "userId")]
+            [$cart (first (filter (fn [$c] (= (get $c "userId") $uid)) $all))]
+            [$items (or (and $cart (get $cart "items")) [])]
+            [$total (reduce
+                      (fn [$acc $i] (+ $acc (* (get $i "qty") (get $i "price"))))
+                      0 $items)]]
+        (res-ok {:items $items :total $total})))))
+
+;; POST /api/shop/cart/items — 장바구니 추가
+(defn handle-add-to-cart [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$body    (json_parse (server_req_body $req))]
+            [$pid     (get $body "productId")]
+            [$qty     (or (get $body "qty") 1)]
+            [$all-p   (dedupe (db-get "shop_products") "productId")]
+            [$prod    (first (filter (fn [$p] (= (get $p "productId") $pid)) $all-p))]]
+        (cond
+          [(nil? $prod) (res-err 404 "상품을 찾을 수 없습니다")]
+          [true
+            (let [[$all-c  (dedupe (db-get "shop_carts") "userId")]
+                  [$cart   (first (filter (fn [$c] (= (get $c "userId") $uid)) $all-c))]
+                  [$items  (or (and $cart (get $cart "items")) [])]
+                  [$new-item {:productId $pid
+                              :name (get $prod "name")
+                              :price (get $prod "price")
+                              :qty $qty}]
+                  [$updated-cart {:userId $uid
+                                  :items (append $items [$new-item])
+                                  :updatedAt (now_iso)}]]
+              (db-post "shop_carts" $updated-cart)
+              (res-ok $updated-cart))])))))
+
+;; ── 주문 ────────────────────────────────────────────────────────
+
+;; GET /api/shop/orders — 내 주문 목록
+(defn handle-list-orders [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$all (dedupe (db-get "shop_orders") "orderId")]
+            [$mine (filter (fn [$o] (= (get $o "buyerId") $uid)) $all)]]
+        (res-ok $mine)))))
+
+;; POST /api/shop/orders — 주문 생성 (장바구니 → 주문)
+(defn handle-create-order [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$body    (json_parse (server_req_body $req))]
+            [$items   (or (get $body "items") [])]
+            [$total   (reduce
+                        (fn [$acc $i] (+ $acc (* (get $i "qty") (get $i "price"))))
+                        0 $items)]
+            [$order   (assoc $body
+                        "orderId"   (str "so-" (now_ms))
+                        "buyerId"   $uid
+                        "total"     $total
+                        "status"    "pending"
+                        "createdAt" (now_iso))]]
+        (db-post "shop_orders" $order)
+        (log-audit $uid "create" (str "order/" (get $order "orderId")) (str "주문 생성: " $total "원"))
+        (res-ok $order)))))
+
+;; PUT /api/shop/orders/:id/status
+(defn handle-order-status [$req]
+  (let [[$uid (get-uid $req)]]
+    (if (nil? $uid)
+      (res-err 401 "인증이 필요합니다")
+      (let [[$oid  (server_req_param $req "id")]
+            [$body (json_parse (server_req_body $req))]
+            [$new-status (get $body "status")]
+            [$all (dedupe (db-get "shop_orders") "orderId")]
+            [$order (first (filter (fn [$o] (= (get $o "orderId") $oid)) $all))]]
+        (cond
+          [(nil? $order)      (res-err 404 "주문을 찾을 수 없습니다")]
+          [(nil? $new-status) (res-err 400 "status 필드가 필요합니다")]
+          [true
+            (let [[$updated (assoc $order "status" $new-status "updatedAt" (now_iso))]]
+              (db-post "shop_orders" $updated)
+              (log-audit $uid "update" (str "order/" $oid) (str "주문상태 변경: " $new-status))
+              (res-ok $updated))])))))
+
+(server_get  "/health"                    "handle-health")
+(server_get  "/api/shop/products"         "handle-public-products")
+(server_get  "/api/shop/products/:id"     "handle-get-product")
+(server_post "/api/shop/products"         "handle-create-product")
+(server_get  "/api/shop/cart"             "handle-get-cart")
+(server_post "/api/shop/cart/items"       "handle-add-to-cart")
+(server_get  "/api/shop/orders"           "handle-list-orders")
+(server_post "/api/shop/orders"           "handle-create-order")
+(server_put  "/api/shop/orders/:id/status" "handle-order-status")
+
+(println (str "[akl-shop] port=" PORT))
+(server_get "/" (fn [$req] (server_json {:service "akl-shop" :version "1.0.0" :description "쇼핑몰 및 주문" :status "ok"})))
+(server_start PORT)
