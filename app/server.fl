@@ -871,6 +871,14 @@ function submitStock(pid) { FreeLang.evaluate('(do-submit-stock \"' + pid + '\")
 (server-get    "/api/shop/products/:id"   "handle-get-product")
 (server-post   "/api/shop/products"       "handle-create-product")
 (server-put    "/api/shop/products/:id"   "handle-update-product")
+; Phase Y-3 함수 (server-start 이전에 정의)
+(defn handle-api-debug [$req]
+  (let [[$last-error (get js/window "__FL_DEBUG" "lastError")]]
+    (server-json 200 (or $last-error {}))))
+
+(defn handle-error-trigger [$req]
+  (+ $undefined-test-var 100))
+
 (server-delete "/api/shop/products/:id"   "handle-delete-product")
 (server-get    "/api/shop/cart"           "handle-get-cart")
 (server-post   "/api/shop/cart/items"     "handle-add-to-cart")
@@ -883,11 +891,3 @@ function submitStock(pid) { FreeLang.evaluate('(do-submit-stock \"' + pid + '\")
 
 (println (str "[akl-shop] port=" PORT " started"))
 (server-start PORT)
-
-; Phase Y-3 함수
-(defn handle-api-debug [$req]
-  (let [[$last-error (get js/window "__FL_DEBUG" "lastError")]]
-    (server-json 200 (or $last-error {}))))
-
-(defn handle-error-trigger [$req]
-  (+ $undefined-test-var 100))
