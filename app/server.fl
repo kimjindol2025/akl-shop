@@ -861,8 +861,7 @@ function submitStock(pid) { FreeLang.evaluate('(do-submit-stock \"' + pid + '\")
 
 ; Phase Y-3 함수 (라우트 등록 이전에 정의)
 (defn handle-api-debug [$req]
-  (let [[$last-error (get js/window "__FL_DEBUG" "lastError")]]
-    (server-json 200 (or $last-error {}))))
+  (server-json {:status "ok" :message "Y-3 엔드포인트 작동중"}))
 
 (defn handle-error-trigger [$req]
   (+ $undefined-test-var 100))
