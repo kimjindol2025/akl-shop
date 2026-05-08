@@ -1,893 +1,238 @@
-;; akl-shop — 쇼핑몰 (FreeLang v11 단일 파일)
-;; Port: 39020 | KimDB: 40003 | SSO: admin.akl.kr
+;; akl-shop — 쇼핑몰 (내부 운영용, PG 제외)
+;; FreeLang v11 | Port: 39020
+;; DB: SQLite (./data/shop.db) — KimDB 제거 (P0-1 마이그레이션 2026-05-08)
 
 (define PORT 39020)
 (define AUTH_URL "http://localhost:39000/api/auth/userinfo")
 (define SERVICE_NAME "akl-shop")
-(define KIMDB "http://localhost:40003/api/c")
-(define BROWSER_JS "/home/kimjin/freelang-v11/browser.js")
+
+;; ── SQLite DB 초기화 ─────────────────────────────────────────────
+(define DB_PATH "./data/shop.db")
+
+(db-create DB_PATH
+  "CREATE TABLE IF NOT EXISTS shop_products (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+  )")
+
+(db-create DB_PATH
+  "CREATE TABLE IF NOT EXISTS shop_carts (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now'))
+  )")
+
+(db-create DB_PATH
+  "CREATE TABLE IF NOT EXISTS shop_orders (
+    id         TEXT PRIMARY KEY,
+    data       TEXT NOT NULL,
+    created_at TEXT DEFAULT (datetime('now'))
+  )")
 
 ;; ── DB 헬퍼 ─────────────────────────────────────────────────────
-(defn db-get [$col]
-  (let [[$res (http_get (str KIMDB "/" $col))]
-        [$body (json_parse (get $res "body"))]]
-    (or (get $body "docs") [])))
 
-(defn db-post [$col $item]
-  (http_post (str KIMDB "/" $col) (json_stringify $item)))
+(defn db-get-products-active []
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM shop_products WHERE json_extract(data, '$.status') = 'active' ORDER BY created_at DESC"
+          [])]]
+    (map (fn [$r] (json-parse (get $r "data"))) $rows)))
 
-(defn db-put [$col $id $item]
-  (http_put (str KIMDB "/" $col "/" $id) (json_stringify $item)))
+(defn db-get-product-by-id [$pid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM shop_products WHERE id = ?"
+          [$pid])]]
+    (if (> (length $rows) 0)
+      (json-parse (get (first $rows) "data"))
+      nil)))
 
-(defn db-delete [$col $id]
-  (http_delete (str KIMDB "/" $col "/" $id)))
+(defn db-upsert-product [$prod]
+  (db-exec DB_PATH
+    "INSERT OR REPLACE INTO shop_products (id, data) VALUES (?, ?)"
+    [(get $prod "productId") (json-stringify $prod)]))
 
-;; ── 응답 헬퍼 ───────────────────────────────────────────────────
-(defn res-ok [$data]
-  (server-json {:success true :data $data}))
+(defn db-get-cart [$uid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM shop_carts WHERE id = ?"
+          [$uid])]]
+    (if (> (length $rows) 0)
+      (json-parse (get (first $rows) "data"))
+      nil)))
 
-(defn res-err [$status $msg]
-  (server-status $status {:success false :error $msg}))
+(defn db-upsert-cart [$cart]
+  (db-exec DB_PATH
+    "INSERT OR REPLACE INTO shop_carts (id, data, updated_at) VALUES (?, ?, datetime('now'))"
+    [(get $cart "userId") (json-stringify $cart)]))
 
-;; ── 감사 로그 ───────────────────────────────────────────────────
+(defn db-get-orders-by-buyer [$uid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM shop_orders WHERE json_extract(data, '$.buyerId') = ? ORDER BY created_at DESC"
+          [$uid])]]
+    (map (fn [$r] (json-parse (get $r "data"))) $rows)))
+
+(defn db-get-order-by-id [$oid]
+  (let [[$rows (db-query DB_PATH
+          "SELECT id, data FROM shop_orders WHERE id = ?"
+          [$oid])]]
+    (if (> (length $rows) 0)
+      (json-parse (get (first $rows) "data"))
+      nil)))
+
+(defn db-upsert-order [$order]
+  (db-exec DB_PATH
+    "INSERT OR REPLACE INTO shop_orders (id, data) VALUES (?, ?)"
+    [(get $order "orderId") (json-stringify $order)]))
+
+;; ── 응답/인증 헬퍼 ───────────────────────────────────────────────
+(defn res-ok [$data] (server-json {:success true :data $data}))
+(defn res-err [$status $msg] (server-status $status {:success false :error $msg}))
+
+(defn get-uid [$req]
+  (let [[$auth (server-req-header $req "authorization")]]
+    (if (or (nil? $auth) (< (length $auth) 8))
+      nil
+      (let [[$token (substring $auth 7 (length $auth))]
+            [$res (http-get-bearer AUTH_URL $token)]
+            [$body (json-parse (get $res "body"))]]
+        (if (get $body "success")
+          (get (get $body "data") "userId")
+          nil)))))
+
 (defn log-audit [$uid $action $resource $detail]
-  (http_post "http://localhost:39006/api/audit/internal/log"
-    (json_stringify {:_serviceKey "akl-service-2026"
+  (http-post "http://localhost:39006/api/audit/internal/log"
+    (json-stringify {:_serviceKey "akl-service-2026"
                      :_serviceId  SERVICE_NAME
                      :actorId     $uid
                      :action      $action
                      :resource    $resource
                      :detail      $detail})))
 
-;; ── 인증 ────────────────────────────────────────────────────────
-(defn get-uid [$req]
-  (let [[$auth (server-req-header $req "authorization")]]
-    (if (or (nil? $auth) (< (length $auth) 8))
-      nil
-      (let [[$token (substring $auth 7 (length $auth))]
-            [$res (http_get_bearer AUTH_URL $token)]
-            [$body (json_parse (get $res "body"))]]
-        (if (get $body "success")
-          (get (get $body "data") "userId")
-          nil)))))
+;; ── 라우트 핸들러 ────────────────────────────────────────────────
 
-(defn get-user-info [$req]
-  (let [[$auth (server-req-header $req "authorization")]]
-    (if (or (nil? $auth) (< (length $auth) 8))
-      nil
-      (let [[$token (substring $auth 7 (length $auth))]
-            [$res (http_get_bearer AUTH_URL $token)]
-            [$body (json_parse (get $res "body"))]]
-        (if (get $body "success")
-          (get $body "data")
-          nil)))))
-
-;; ── 정적 파일 ───────────────────────────────────────────────────
-(defn handle-browser-js [$req]
-  (let [[$js (file-read BROWSER_JS)]]
-    (server-js $js)))
-
-;; ── 헬스체크 ────────────────────────────────────────────────────
+;; GET /health
 (defn handle-health [$req]
-  (server-json {:service "akl-shop" :status "ok" :version "2.0.0"}))
+  (server-json {:service "akl-shop" :status "ok" :version "2.0.0" :db "sqlite"}))
 
-;; ── /api/me ─────────────────────────────────────────────────────
-(defn handle-me [$req]
-  (let [[$user (get-user-info $req)]]
-    (if (nil? $user)
-      (res-err 401 "인증이 필요합니다")
-      (res-ok $user))))
-
-;; ── 상품 API ────────────────────────────────────────────────────
+;; GET /api/shop/products
 (defn handle-public-products [$req]
-  (let [[$all (db-get "shop_products")]
-        [$active (filter (fn [$p] (= (get $p "status") "active")) $all)]]
-    (res-ok $active)))
+  (res-ok (db-get-products-active)))
 
+;; GET /api/shop/products/:id
 (defn handle-get-product [$req]
-  (let [[$pid (server-req-param $req "id")]
-        [$all (db-get "shop_products")]
-        [$prod (first (filter (fn [$p] (= (get $p "productId") $pid)) $all))]]
-    (if (nil? $prod)
-      (res-err 404 "상품을 찾을 수 없습니다")
-      (res-ok $prod))))
+  (let [[$pid  (server-req-param $req "id")]
+        [$prod (db-get-product-by-id $pid)]]
+    (cond
+      [(nil? $prod) (res-err 404 "상품을 찾을 수 없습니다")]
+      [true (res-ok $prod)])))
 
+;; POST /api/shop/products
 (defn handle-create-product [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$body (json_parse (server-req-body $req))]
+      (let [[$body (json-parse (server-req-body $req))]
             [$prod (assoc $body
-                     "productId" (str "sp-" (now_ms))
+                     "productId" (str "sp-" (now-ms))
                      "sellerId"  $uid
                      "status"    "active"
                      "stock"     (or (get $body "stock") 0)
-                     "createdAt" (now_iso))]]
-        (db-post "shop_products" $prod)
+                     "createdAt" (now-iso))]]
+        (db-upsert-product $prod)
         (log-audit $uid "create" (str "product/" (get $prod "productId")) (or (get $body "name") ""))
         (res-ok $prod)))))
 
-(defn handle-update-product [$req]
-  (let [[$uid (get-uid $req)]]
-    (if (nil? $uid)
-      (res-err 401 "인증이 필요합니다")
-      (let [[$pid  (server-req-param $req "id")]
-            [$body (json_parse (server-req-body $req))]
-            [$all  (db-get "shop_products")]
-            [$prod (first (filter (fn [$p] (= (get $p "productId") $pid)) $all))]]
-        (if (nil? $prod)
-          (res-err 404 "상품을 찾을 수 없습니다")
-          (let [[$updated (assoc $prod
-                            "name"      (or (get $body "name") (get $prod "name"))
-                            "price"     (or (get $body "price") (get $prod "price"))
-                            "stock"     (or (get $body "stock") (get $prod "stock"))
-                            "status"    (or (get $body "status") (get $prod "status"))
-                            "updatedAt" (now_iso))]]
-            (db-post "shop_products" $updated)
-            (log-audit $uid "update" (str "product/" $pid) (get $updated "name"))
-            (res-ok $updated)))))))
-
-(defn handle-delete-product [$req]
-  (let [[$uid (get-uid $req)]]
-    (if (nil? $uid)
-      (res-err 401 "인증이 필요합니다")
-      (let [[$pid (server-req-param $req "id")]]
-        (db-delete "shop_products" $pid)
-        (log-audit $uid "delete" (str "product/" $pid) "")
-        (res-ok {:deleted $pid})))))
-
-;; ── 장바구니 API ─────────────────────────────────────────────────
+;; GET /api/shop/cart
 (defn handle-get-cart [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$all  (db-get "shop_carts")]
-            [$cart (first (filter (fn [$c] (= (get $c "userId") $uid)) $all))]
+      (let [[$cart  (db-get-cart $uid)]
             [$items (or (and $cart (get $cart "items")) [])]
-            [$total (reduce (fn [$acc $i] (+ $acc (* (get $i "qty") (get $i "price")))) 0 $items)]]
+            [$total (reduce
+                      (fn [$acc $i] (+ $acc (* (or (get $i "qty") 1) (or (get $i "price") 0))))
+                      0 $items)]]
         (res-ok {:items $items :total $total})))))
 
+;; POST /api/shop/cart/items
 (defn handle-add-to-cart [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$body  (json_parse (server-req-body $req))]
-            [$pid   (get $body "productId")]
-            [$qty   (or (get $body "quantity") (get $body "qty") 1)]
-            [$all-p (db-get "shop_products")]
-            [$prod  (first (filter (fn [$p] (= (get $p "productId") $pid)) $all-p))]]
-        (if (nil? $prod)
-          (res-err 404 "상품을 찾을 수 없습니다")
-          (let [[$all-c   (db-get "shop_carts")]
-                [$cart    (first (filter (fn [$c] (= (get $c "userId") $uid)) $all-c))]
-                [$items   (or (and $cart (get $cart "items")) [])]
-                [$exists  (first (filter (fn [$i] (= (get $i "productId") $pid)) $items))]
-                [$merged  (if $exists
-                            (map (fn [$i]
-                                   (if (= (get $i "productId") $pid)
-                                     (assoc $i "qty" (+ (get $i "qty") $qty))
-                                     $i))
-                                 $items)
-                            (append $items [{:productId $pid
-                                            :name      (get $prod "name")
-                                            :price     (get $prod "price")
-                                            :qty       $qty}]))]
-                [$updated {:userId    $uid
-                           :items     $merged
-                           :updatedAt (now_iso)}]]
-            (db-post "shop_carts" $updated)
-            (res-ok $updated)))))))
+      (let [[$body (json-parse (server-req-body $req))]
+            [$pid  (get $body "productId")]
+            [$qty  (or (get $body "qty") 1)]
+            [$prod (db-get-product-by-id $pid)]]
+        (cond
+          [(nil? $prod) (res-err 404 "상품을 찾을 수 없습니다")]
+          [true
+            (let [[$cart     (db-get-cart $uid)]
+                  [$items    (or (and $cart (get $cart "items")) [])]
+                  [$new-item {:productId $pid
+                              :name      (get $prod "name")
+                              :price     (get $prod "price")
+                              :qty       $qty}]
+                  [$new-cart {:userId    $uid
+                              :items     (append $items [$new-item])
+                              :updatedAt (now-iso)}]]
+              (db-upsert-cart $new-cart)
+              (res-ok $new-cart))])))))
 
-(defn handle-remove-from-cart [$req]
-  (let [[$uid (get-uid $req)]]
-    (if (nil? $uid)
-      (res-err 401 "인증이 필요합니다")
-      (let [[$pid    (server-req-param $req "productId")]
-            [$all-c  (db-get "shop_carts")]
-            [$cart   (first (filter (fn [$c] (= (get $c "userId") $uid)) $all-c))]
-            [$items  (or (and $cart (get $cart "items")) [])]
-            [$kept   (filter (fn [$i] (not (= (get $i "productId") $pid))) $items)]
-            [$updated {:userId    $uid
-                       :items     $kept
-                       :updatedAt (now_iso)}]]
-        (db-post "shop_carts" $updated)
-        (res-ok $updated)))))
-
-;; ── 주문 API ────────────────────────────────────────────────────
-(defn handle-list-all-orders [$req]
-  (let [[$auth (server-req-header $req "authorization")]]
-    (if (or (nil? $auth) (< (length $auth) 8))
-      (res-err 401 "인증이 필요합니다")
-      (let [[$token (substring $auth 7 (length $auth))]
-            [$res   (http_get_bearer AUTH_URL $token)]
-            [$body  (json_parse (get $res "body"))]]
-        (if (and (get $body "success")
-                 (= (get (get $body "data") "role") "admin"))
-          (res-ok (db-get "shop_orders"))
-          (res-err 403 "관리자 권한이 필요합니다"))))))
-
+;; GET /api/shop/orders
 (defn handle-list-orders [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$all  (db-get "shop_orders")]
-            [$mine (filter (fn [$o] (= (get $o "buyerId") $uid)) $all)]]
-        (res-ok $mine)))))
+      (res-ok (db-get-orders-by-buyer $uid)))))
 
+;; POST /api/shop/orders
 (defn handle-create-order [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
-      (let [[$body  (json_parse (server-req-body $req))]
+      (let [[$body  (json-parse (server-req-body $req))]
             [$items (or (get $body "items") [])]
-            [$total (or (get $body "total")
-                        (reduce (fn [$acc $i] (+ $acc (* (get $i "qty") (get $i "price")))) 0 $items))]
+            [$total (reduce
+                      (fn [$acc $i] (+ $acc (* (or (get $i "qty") 1) (or (get $i "price") 0))))
+                      0 $items)]
             [$order (assoc $body
-                      "orderId"   (str "so-" (now_ms))
+                      "orderId"   (str "so-" (now-ms))
                       "buyerId"   $uid
                       "total"     $total
                       "status"    "pending"
-                      "createdAt" (now_iso))]]
-        (db-post "shop_orders" $order)
-        (log-audit $uid "create" (str "order/" (get $order "orderId")) (str "주문: " $total "원"))
+                      "createdAt" (now-iso))]]
+        (db-upsert-order $order)
+        (log-audit $uid "create" (str "order/" (get $order "orderId")) (str "주문 생성: " $total "원"))
         (res-ok $order)))))
 
+;; PUT /api/shop/orders/:id/status
 (defn handle-order-status [$req]
   (let [[$uid (get-uid $req)]]
     (if (nil? $uid)
       (res-err 401 "인증이 필요합니다")
       (let [[$oid        (server-req-param $req "id")]
-            [$body       (json_parse (server-req-body $req))]
+            [$body       (json-parse (server-req-body $req))]
             [$new-status (get $body "status")]
-            [$all        (db-get "shop_orders")]
-            [$order      (first (filter (fn [$o] (= (get $o "orderId") $oid)) $all))]]
+            [$order      (db-get-order-by-id $oid)]]
         (cond
           [(nil? $order)      (res-err 404 "주문을 찾을 수 없습니다")]
           [(nil? $new-status) (res-err 400 "status 필드가 필요합니다")]
           [true
-            (let [[$updated (assoc $order "status" $new-status "updatedAt" (now_iso))]]
-              (db-post "shop_orders" $updated)
-              (log-audit $uid "update" (str "order/" $oid) (str "상태변경: " $new-status))
+            (let [[$updated (assoc $order "status" $new-status "updatedAt" (now-iso))]]
+              (db-upsert-order $updated)
+              (log-audit $uid "update" (str "order/" $oid) (str "주문상태 변경: " $new-status))
               (res-ok $updated))])))))
 
-;; ── HTML 생성 ────────────────────────────────────────────────────
-(defn build-html []
-  (str
-"<!DOCTYPE html><html lang='ko'><head>
-<meta charset='UTF-8'>
-<meta name='viewport' content='width=device-width,initial-scale=1'>
-<title>AKL Shop</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f5f6fa;color:#2d3436}
-/* ── 공통 ── */
-.hidden{display:none!important}
-.btn{padding:8px 16px;border:none;border-radius:6px;cursor:pointer;font-size:14px;font-weight:500}
-.btn-primary{background:#6c5ce7;color:#fff}.btn-primary:hover{background:#5a4bd1}
-.btn-danger{background:#d63031;color:#fff}.btn-danger:hover{background:#c0392b}
-.btn-success{background:#00b894;color:#fff}.btn-success:hover{background:#00a381}
-.btn-outline{background:#fff;border:1px solid #dfe6e9;color:#2d3436}.btn-outline:hover{background:#f5f6fa}
-.tag{display:inline-block;padding:2px 8px;border-radius:12px;font-size:12px;font-weight:600}
-.tag-active{background:#d4f4e8;color:#00b894}
-.tag-inactive{background:#ffeaa7;color:#e17055}
-.tag-pending{background:#ffeaa7;color:#e17055}
-.tag-confirmed{background:#d4f4e8;color:#00b894}
-.tag-shipped{background:#dfe6e9;color:#636e72}
-.tag-delivered{background:#b2bec3;color:#fff}
-.card{background:#fff;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.06);padding:20px;margin-bottom:16px}
-input,select,textarea{width:100%;padding:10px 12px;border:1px solid #dfe6e9;border-radius:8px;font-size:14px;outline:none}
-input:focus,select:focus,textarea:focus{border-color:#6c5ce7}
-.form-group{margin-bottom:14px}
-.form-group label{display:block;font-size:13px;font-weight:600;margin-bottom:6px;color:#636e72}
-/* ── 로그인 화면 ── */
-#login-screen{display:flex;align-items:center;justify-content:center;min-height:100vh;background:linear-gradient(135deg,#667eea,#764ba2)}
-.login-box{background:#fff;border-radius:16px;padding:48px 40px;text-align:center;width:360px;box-shadow:0 20px 60px rgba(0,0,0,.2)}
-.login-box h1{font-size:28px;color:#2d3436;margin-bottom:8px}
-.login-box p{color:#636e72;margin-bottom:32px;font-size:15px}
-.login-btn{display:block;width:100%;padding:14px;background:#6c5ce7;color:#fff;border:none;border-radius:10px;font-size:16px;font-weight:600;cursor:pointer;transition:.2s}
-.login-btn:hover{background:#5a4bd1;transform:translateY(-1px)}
-/* ── 어드민 레이아웃 ── */
-#admin-app{display:flex;min-height:100vh}
-.sidebar{width:220px;background:#2d3436;color:#fff;flex-shrink:0;display:flex;flex-direction:column}
-.sidebar-logo{padding:24px 20px;font-size:20px;font-weight:800;color:#6c5ce7;letter-spacing:-0.5px;border-bottom:1px solid #3d4851}
-.sidebar-menu{flex:1;padding:12px 0}
-.sidebar-item{display:flex;align-items:center;gap:10px;padding:12px 20px;color:#b2bec3;cursor:pointer;font-size:14px;transition:.15s;border-left:3px solid transparent}
-.sidebar-item:hover{background:#3d4851;color:#fff}
-.sidebar-item.active{background:#3d4851;color:#6c5ce7;border-left-color:#6c5ce7;font-weight:600}
-.sidebar-item .icon{font-size:18px}
-.main-area{flex:1;display:flex;flex-direction:column;min-width:0}
-.topbar{background:#fff;padding:0 28px;height:60px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #eee;box-shadow:0 1px 4px rgba(0,0,0,.04)}
-.topbar-title{font-size:18px;font-weight:700}
-.topbar-user{display:flex;align-items:center;gap:10px;font-size:14px;color:#636e72}
-.content{flex:1;padding:28px;overflow-y:auto}
-/* ── 고객 레이아웃 ── */
-#user-app{min-height:100vh}
-.user-header{background:#6c5ce7;color:#fff;padding:16px 20px;display:flex;justify-content:space-between;align-items:center}
-.user-header h1{font-size:20px;font-weight:800}
-.tabs{display:flex;background:#fff;border-bottom:2px solid #eee}
-.tab-btn{flex:1;padding:14px;border:none;background:none;font-size:14px;font-weight:600;color:#636e72;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-2px}
-.tab-btn.active{color:#6c5ce7;border-bottom-color:#6c5ce7}
-.tab-content{padding:20px;max-width:800px;margin:0 auto}
-/* ── 상품 그리드 ── */
-.product-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
-.product-card{background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.06);transition:.2s;cursor:pointer}
-.product-card:hover{transform:translateY(-3px);box-shadow:0 6px 20px rgba(0,0,0,.1)}
-.product-img{width:100%;height:160px;background:linear-gradient(135deg,#667eea20,#764ba220);display:flex;align-items:center;justify-content:center;font-size:48px}
-.product-info{padding:14px}
-.product-name{font-size:15px;font-weight:700;margin-bottom:4px}
-.product-price{font-size:18px;font-weight:800;color:#6c5ce7}
-.product-stock{font-size:12px;color:#636e72;margin-top:4px}
-/* ── 테이블 ── */
-.table-wrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th{padding:12px 16px;text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:#636e72;background:#f5f6fa;border-bottom:2px solid #eee}
-td{padding:12px 16px;border-bottom:1px solid #f0f0f0;vertical-align:middle}
-tr:last-child td{border-bottom:none}
-tr:hover td{background:#fafafa}
-/* ── 모달 ── */
-.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px}
-.modal{background:#fff;border-radius:16px;width:100%;max-width:480px;padding:28px;max-height:90vh;overflow-y:auto}
-.modal h3{font-size:18px;font-weight:700;margin-bottom:20px}
-.modal-footer{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
-/* ── 장바구니 ── */
-.cart-item{display:flex;align-items:center;justify-content:space-between;padding:14px 0;border-bottom:1px solid #f0f0f0}
-.cart-item:last-child{border-bottom:none}
-.cart-total{font-size:20px;font-weight:800;color:#6c5ce7;text-align:right;padding:16px 0}
-/* ── 통계 카드 ── */
-.stat-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px;margin-bottom:24px}
-.stat-card{background:#fff;border-radius:12px;padding:20px;box-shadow:0 2px 8px rgba(0,0,0,.06)}
-.stat-card .label{font-size:12px;color:#636e72;font-weight:600;text-transform:uppercase;letter-spacing:.5px}
-.stat-card .value{font-size:32px;font-weight:800;color:#2d3436;margin-top:8px}
-.stat-card .sub{font-size:13px;color:#00b894;margin-top:4px}
-/* ── 알림 ── */
-.toast{position:fixed;top:20px;right:20px;background:#2d3436;color:#fff;padding:12px 20px;border-radius:10px;font-size:14px;z-index:9999;transform:translateX(200%);transition:.3s}
-.toast.show{transform:translateX(0)}
-</style>
-</head>
-<body>
+;; ── 라우트 등록 ──────────────────────────────────────────────────
+(server-get  "/"                           (fn [$req] (server-json {:service "akl-shop" :version "2.0.0" :db "sqlite" :status "ok"})))
+(server-get  "/health"                     "handle-health")
+(server-get  "/api/shop/products"          "handle-public-products")
+(server-get  "/api/shop/products/:id"      "handle-get-product")
+(server-post "/api/shop/products"          "handle-create-product")
+(server-get  "/api/shop/cart"              "handle-get-cart")
+(server-post "/api/shop/cart/items"        "handle-add-to-cart")
+(server-get  "/api/shop/orders"            "handle-list-orders")
+(server-post "/api/shop/orders"            "handle-create-order")
+(server-put  "/api/shop/orders/:id/status" "handle-order-status")
 
-<!-- 로딩 -->
-<div id='loading' style='display:flex;align-items:center;justify-content:center;min-height:100vh;font-size:18px;color:#636e72'>
-  로딩 중...
-</div>
-
-<!-- 로그인 화면 -->
-<div id='login-screen' class='hidden'>
-  <div class='login-box'>
-    <h1>🛒 AKL Shop</h1>
-    <p>AKL 계정으로 로그인하세요</p>
-    <button class='login-btn' onclick='doLogin()'>AKL 계정으로 로그인</button>
-  </div>
-</div>
-
-<!-- 어드민 앱 -->
-<div id='admin-app' class='hidden'>
-  <aside class='sidebar'>
-    <div class='sidebar-logo'>🛒 AKL Shop</div>
-    <nav class='sidebar-menu'>
-      <div class='sidebar-item active' onclick='showAdminTab(\"dashboard\",this)'>
-        <span class='icon'>📊</span> 대시보드
-      </div>
-      <div class='sidebar-item' onclick='showAdminTab(\"products\",this)'>
-        <span class='icon'>📦</span> 상품관리
-      </div>
-      <div class='sidebar-item' onclick='showAdminTab(\"orders\",this)'>
-        <span class='icon'>📋</span> 주문관리
-      </div>
-      <div class='sidebar-item' onclick='showAdminTab(\"stock\",this)'>
-        <span class='icon'>🏭</span> 재고현황
-      </div>
-    </nav>
-    <div style='padding:16px 20px;border-top:1px solid #3d4851'>
-      <div style='font-size:12px;color:#636e72;margin-bottom:8px' id='admin-user-info'>관리자</div>
-      <button class='btn btn-outline' onclick='doLogout()' style='width:100%;color:#b2bec3;border-color:#3d4851;background:#3d4851'>로그아웃</button>
-    </div>
-  </aside>
-  <div class='main-area'>
-    <header class='topbar'>
-      <div class='topbar-title' id='admin-tab-title'>대시보드</div>
-      <div class='topbar-user'>
-        <span>👤</span><span id='admin-username'>관리자</span>
-      </div>
-    </header>
-    <main class='content' id='admin-content'></main>
-  </div>
-</div>
-
-<!-- 고객 앱 -->
-<div id='user-app' class='hidden'>
-  <header class='user-header'>
-    <h1>🛒 AKL Shop</h1>
-    <div style='display:flex;align-items:center;gap:12px'>
-      <span style='font-size:14px' id='user-welcome'></span>
-      <button class='btn' style='background:rgba(255,255,255,.2);color:#fff;font-size:13px' onclick='doLogout()'>로그아웃</button>
-    </div>
-  </header>
-  <div class='tabs'>
-    <button class='tab-btn active' onclick='showUserTab(\"shop\",this)'>🛍️ 쇼핑하기</button>
-    <button class='tab-btn' onclick='showUserTab(\"cart\",this)'>🛒 장바구니</button>
-    <button class='tab-btn' onclick='showUserTab(\"orders\",this)'>📋 주문내역</button>
-  </div>
-  <div class='tab-content' id='user-content'></div>
-</div>
-
-<!-- 모달들 -->
-<div id='modal-bg' class='modal-bg hidden' onclick='closeModal(event)'>
-  <div class='modal' id='modal-box'></div>
-</div>
-<div class='toast' id='toast'></div>
-
-<script src='/browser.js'></script>
-<script type='text/freelang'>
-
-(define api-url \"/api\")
-(define token-key \"akl_token\")
-
-(defn get-token []
-  (or (storage-get token-key) (cookie-get \"akl_token\")))
-
-(defn set-token [$t]
-  (storage-set token-key $t)
-  (cookie-set \"akl_token\" $t 86400))
-
-(defn api-get [$path]
-  (let [[$token (get-token)]]
-    (fetch-auth \"GET\" (str api-url $path) $token nil)))
-
-(defn api-post [$path $body]
-  (let [[$token (get-token)]]
-    (fetch-auth \"POST\" (str api-url $path) $token $body)))
-
-(defn api-put [$path $body]
-  (let [[$token (get-token)]]
-    (fetch-auth \"PUT\" (str api-url $path) $token $body)))
-
-(defn api-delete [$path]
-  (let [[$token (get-token)]]
-    (fetch-auth \"DELETE\" (str api-url $path) $token nil)))
-
-;; ── 상태 ─────────────────────────────────────────────────────────
-(define $state {:user nil :role nil :products [] :orders [] :cart {:items [] :total 0}})
-
-(defn set-state [$key $val]
-  (set! $state (assoc $state $key $val)))
-
-;; ── 초기화 ───────────────────────────────────────────────────────
-(defn init []
-  (let [[$token (url-param \"akl_token\")]]
-    (when (not (nil? $token))
-      (set-token $token)
-      (url-remove-param \"akl_token\")))
-  (let [[$token (get-token)]]
-    (if (nil? $token)
-      (show-login)
-      (let [[$res (fetch-auth \"GET\" \"/api/me\" $token nil)]]
-        (if (and (get $res \"ok\") (get (get $res \"data\") \"success\"))
-          (let [[$data (get (get $res \"data\") \"data\")]
-                [$role (get $data \"role\")]]
-            (set-state \"user\" $data)
-            (set-state \"role\" $role)
-            (if (= $role \"admin\")
-              (init-admin $data)
-              (init-user $data)))
-          (show-login))))))
-
-(defn show-login []
-  (dom-hide (dom-by-id \"loading\"))
-  (dom-show (dom-by-id \"login-screen\")))
-
-;; ── 어드민 초기화 ─────────────────────────────────────────────────
-(defn init-admin [$user]
-  (dom-hide (dom-by-id \"loading\"))
-  (dom-show (dom-by-id \"admin-app\"))
-  (dom-set-text (dom-by-id \"admin-username\") (or (get $user \"name\") (get $user \"email\")))
-  (dom-set-text (dom-by-id \"admin-user-info\") (str \"🔑 \" (or (get $user \"email\") \"\")))
-  (load-admin-dashboard))
-
-;; ── 고객 초기화 ───────────────────────────────────────────────────
-(defn init-user [$user]
-  (dom-hide (dom-by-id \"loading\"))
-  (dom-show (dom-by-id \"user-app\"))
-  (dom-set-text (dom-by-id \"user-welcome\") (str \"안녕하세요, \" (or (get $user \"name\") \"고객님\")))
-  (load-user-shop))
-
-;; ── 어드민: 대시보드 ──────────────────────────────────────────────
-(defn load-admin-dashboard []
-  (let [[$pres (api-get \"/shop/products\")]
-        [$ores (api-get \"/shop/orders/all\")]
-        [$prods (if (get $pres \"ok\") (or (get (get $pres \"data\") \"data\") []) [])]
-        [$orders (if (get $ores \"ok\") (or (get (get $ores \"data\") \"data\") []) [])]
-        [$revenue (reduce (fn [$a $o] (+ $a (or (get $o \"total\") 0))) 0 $orders)]
-        [$pending (length (filter (fn [$o] (= (get $o \"status\") \"pending\")) $orders))]]
-    (set-state \"products\" $prods)
-    (set-state \"orders\" $orders)
-    (dom-set-html (dom-by-id \"admin-content\")
-      (str
-        \"<div class='stat-grid'>\"
-        \"<div class='stat-card'><div class='label'>총 상품</div><div class='value'>\" (length $prods) \"</div><div class='sub'>등록된 상품</div></div>\"
-        \"<div class='stat-card'><div class='label'>총 주문</div><div class='value'>\" (length $orders) \"</div><div class='sub'>전체 주문</div></div>\"
-        \"<div class='stat-card'><div class='label'>대기 주문</div><div class='value'>\" $pending \"</div><div class='sub'>처리 필요</div></div>\"
-        \"<div class='stat-card'><div class='label'>총 매출</div><div class='value'>\" (str (num-to-str $revenue) \"원\") \"</div><div class='sub'>누적 매출</div></div>\"
-        \"</div>\"
-        \"<div class='card'><h3 style='margin-bottom:16px'>최근 주문</h3>\"
-        (render-orders-table $orders)
-        \"</div>\"))))
-
-;; ── 어드민: 상품관리 ──────────────────────────────────────────────
-(defn load-admin-products []
-  (let [[$res (api-get \"/shop/products\")]
-        [$prods (if (get $res \"ok\") (or (get (get $res \"data\") \"data\") []) [])]]
-    (set-state \"products\" $prods)
-    (dom-set-html (dom-by-id \"admin-content\")
-      (str
-        \"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:20px'>\"
-        \"<h2>상품관리</h2>\"
-        \"<button class='btn btn-primary' onclick=\\\"showProductModal()\\\">+ 상품 등록</button>\"
-        \"</div>\"
-        \"<div class='card table-wrap'>\"
-        (render-products-admin $prods)
-        \"</div>\"))))
-
-(defn render-products-admin [$prods]
-  (if (= (length $prods) 0)
-    \"<div style='text-align:center;padding:40px;color:#636e72'>등록된 상품이 없습니다</div>\"
-    (str
-      \"<table><thead><tr>\"
-      \"<th>상품명</th><th>가격</th><th>재고</th><th>상태</th><th>등록일</th><th>관리</th>\"
-      \"</tr></thead><tbody>\"
-      (join (map (fn [$p]
-        (str \"<tr>\"
-          \"<td>\" (get $p \"name\") \"</td>\"
-          \"<td>\" (num-to-str (or (get $p \"price\") 0)) \"원</td>\"
-          \"<td>\" (num-to-str (or (get $p \"stock\") 0)) \"개</td>\"
-          \"<td><span class='tag tag-\" (get $p \"status\") \"'>\" (get $p \"status\") \"</span></td>\"
-          \"<td>\" (or (get $p \"createdAt\") \"-\") \"</td>\"
-          \"<td><button class='btn btn-danger' style='font-size:12px;padding:5px 10px' onclick=\\\"deleteProduct('\" (get $p \"productId\") \"')\\\">삭제</button></td>\"
-          \"</tr>\")) $prods) \"\")
-      \"</tbody></table>\")))
-
-;; ── 어드민: 주문관리 ──────────────────────────────────────────────
-(defn load-admin-orders []
-  (let [[$res (api-get \"/shop/orders/all\")]
-        [$orders (if (get $res \"ok\") (or (get (get $res \"data\") \"data\") []) [])]]
-    (set-state \"orders\" $orders)
-    (dom-set-html (dom-by-id \"admin-content\")
-      (str
-        \"<h2 style='margin-bottom:20px'>주문관리</h2>\"
-        \"<div class='card table-wrap'>\"
-        (render-orders-table $orders)
-        \"</div>\"))))
-
-(defn render-orders-table [$orders]
-  (if (= (length $orders) 0)
-    \"<div style='text-align:center;padding:40px;color:#636e72'>주문이 없습니다</div>\"
-    (str
-      \"<table><thead><tr>\"
-      \"<th>주문ID</th><th>구매자</th><th>금액</th><th>상태</th><th>주문일</th><th>상태변경</th>\"
-      \"</tr></thead><tbody>\"
-      (join (map (fn [$o]
-        (str \"<tr>\"
-          \"<td style='font-family:monospace;font-size:12px'>\" (get $o \"orderId\") \"</td>\"
-          \"<td>\" (or (get $o \"buyerId\") \"-\") \"</td>\"
-          \"<td style='font-weight:700'>\" (num-to-str (or (get $o \"total\") 0)) \"원</td>\"
-          \"<td><span class='tag tag-\" (get $o \"status\") \"'>\" (get $o \"status\") \"</span></td>\"
-          \"<td>\" (or (get $o \"createdAt\") \"-\") \"</td>\"
-          \"<td>\"
-            \"<select onchange=\\\"changeOrderStatus('\" (get $o \"orderId\") \"',this.value)\\\">\"
-            \"<option value=''>-- 변경 --</option>\"
-            \"<option value='confirmed'>confirmed</option>\"
-            \"<option value='shipped'>shipped</option>\"
-            \"<option value='delivered'>delivered</option>\"
-            \"<option value='cancelled'>cancelled</option>\"
-            \"</select>\"
-          \"</td>\"
-          \"</tr>\")) $orders) \"\")
-      \"</tbody></table>\")))
-
-;; ── 어드민: 재고현황 ──────────────────────────────────────────────
-(defn load-admin-stock []
-  (let [[$res (api-get \"/shop/products\")]
-        [$prods (if (get $res \"ok\") (or (get (get $res \"data\") \"data\") []) [])]]
-    (dom-set-html (dom-by-id \"admin-content\")
-      (str
-        \"<h2 style='margin-bottom:20px'>재고현황</h2>\"
-        \"<div class='product-grid'>\"
-        (join (map (fn [$p]
-          (let [[$stock (or (get $p \"stock\") 0)]
-                [$color (if (< $stock 5) \"#d63031\" (if (< $stock 20) \"#e17055\" \"#00b894\"))]]
-            (str
-              \"<div class='card'>\"
-              \"<div style='font-weight:700;font-size:15px;margin-bottom:8px'>\" (get $p \"name\") \"</div>\"
-              \"<div style='font-size:32px;font-weight:900;color:\" $color \"'>\" $stock \"</div>\"
-              \"<div style='font-size:12px;color:#636e72;margin-top:4px'>재고 수량</div>\"
-              \"<div style='margin-top:12px'>\"
-              \"<button class='btn btn-outline' style='font-size:12px' onclick=\\\"showStockModal('\" (get $p \"productId\") \"','\" (get $p \"name\") \"')\\\">재고 수정</button>\"
-              \"</div>\"
-              \"</div>\"))) $prods) \"\")
-        \"</div>\"))))
-
-;; ── 고객: 쇼핑 ───────────────────────────────────────────────────
-(defn load-user-shop []
-  (let [[$res (fetch-get \"/api/shop/products\")]
-        [$prods (if (get $res \"ok\") (or (get (get $res \"data\") \"data\") []) [])]]
-    (set-state \"products\" $prods)
-    (dom-set-html (dom-by-id \"user-content\")
-      (str
-        \"<div class='product-grid'>\"
-        (if (= (length $prods) 0)
-          \"<div style='text-align:center;padding:40px;color:#636e72;grid-column:1/-1'>상품이 없습니다</div>\"
-          (join (map (fn [$p]
-            (str
-              \"<div class='product-card' onclick=\\\"showProductDetail('\" (get $p \"productId\") \"')\\\">\"
-              \"<div class='product-img'>🛍️</div>\"
-              \"<div class='product-info'>\"
-              \"<div class='product-name'>\" (get $p \"name\") \"</div>\"
-              \"<div class='product-price'>\" (num-to-str (or (get $p \"price\") 0)) \"원</div>\"
-              \"<div class='product-stock'>재고: \" (num-to-str (or (get $p \"stock\") 0)) \"개</div>\"
-              \"</div></div>\")) $prods) \"\"))
-        \"</div>\"))))
-
-;; ── 고객: 장바구니 ────────────────────────────────────────────────
-(defn load-user-cart []
-  (let [[$res (api-get \"/shop/cart\")]
-        [$data (if (get $res \"ok\") (get (get $res \"data\") \"data\") {:items [] :total 0})]
-        [$items (or (get $data \"items\") [])]
-        [$total (or (get $data \"total\") 0)]]
-    (set-state \"cart\" $data)
-    (dom-set-html (dom-by-id \"user-content\")
-      (str
-        \"<h3 style='margin-bottom:16px'>🛒 장바구니</h3>\"
-        (if (= (length $items) 0)
-          \"<div class='card' style='text-align:center;padding:40px;color:#636e72'>장바구니가 비어있습니다</div>\"
-          (str
-            \"<div class='card'>\"
-            (join (map (fn [$i]
-              (str
-                \"<div class='cart-item'>\"
-                \"<div><div style='font-weight:700'>\" (get $i \"name\") \"</div>\"
-                \"<div style='font-size:13px;color:#636e72'>\" (num-to-str (or (get $i \"qty\") 1)) \"개 × \" (num-to-str (or (get $i \"price\") 0)) \"원</div></div>\"
-                \"<div style='display:flex;align-items:center;gap:10px'>\"
-                \"<span style='font-weight:700'>\" (num-to-str (* (or (get $i \"qty\") 1) (or (get $i \"price\") 0))) \"원</span>\"
-                \"<button class='btn btn-danger' style='font-size:12px;padding:4px 8px' onclick=\\\"removeFromCart('\" (get $i \"productId\") \"')\\\">삭제</button>\"
-                \"</div></div>\")) $items) \"\")
-            \"<div class='cart-total'>합계: \" (num-to-str $total) \"원</div>\"
-            \"<button class='btn btn-primary' style='width:100%' onclick='checkoutCart()'>주문하기</button>\"
-            \"</div>\"))))))
-
-;; ── 고객: 주문내역 ────────────────────────────────────────────────
-(defn load-user-orders []
-  (let [[$res (api-get \"/shop/orders\")]
-        [$orders (if (get $res \"ok\") (or (get (get $res \"data\") \"data\") []) [])]]
-    (set-state \"orders\" $orders)
-    (dom-set-html (dom-by-id \"user-content\")
-      (str
-        \"<h3 style='margin-bottom:16px'>📋 주문내역</h3>\"
-        (if (= (length $orders) 0)
-          \"<div class='card' style='text-align:center;padding:40px;color:#636e72'>주문내역이 없습니다</div>\"
-          (join (map (fn [$o]
-            (str
-              \"<div class='card'>\"
-              \"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px'>\"
-              \"<div style='font-family:monospace;font-size:13px;color:#636e72'>\" (get $o \"orderId\") \"</div>\"
-              \"<span class='tag tag-\" (get $o \"status\") \"'>\" (get $o \"status\") \"</span>\"
-              \"</div>\"
-              \"<div style='font-size:22px;font-weight:800;color:#6c5ce7'>\" (num-to-str (or (get $o \"total\") 0)) \"원</div>\"
-              \"<div style='font-size:13px;color:#636e72;margin-top:4px'>\" (or (get $o \"createdAt\") \"-\") \"</div>\"
-              \"</div>\")) $orders) \"\"))))))
-
-;; ── 탭 전환 ──────────────────────────────────────────────────────
-(defn show-admin-tab-content [$tab]
-  (cond
-    [(= $tab \"dashboard\") (load-admin-dashboard)]
-    [(= $tab \"products\")  (load-admin-products)]
-    [(= $tab \"orders\")    (load-admin-orders)]
-    [(= $tab \"stock\")     (load-admin-stock)]
-    [true nil]))
-
-(defn show-user-tab-content [$tab]
-  (cond
-    [(= $tab \"shop\")   (load-user-shop)]
-    [(= $tab \"cart\")   (load-user-cart)]
-    [(= $tab \"orders\") (load-user-orders)]
-    [true nil]))
-
-;; ── 상품 상세 모달 ────────────────────────────────────────────────
-(defn show-product-detail-modal [$pid]
-  (let [[$prods (get $state \"products\")]
-        [$prod  (first (filter (fn [$p] (= (get $p \"productId\") $pid)) $prods))]]
-    (when (not (nil? $prod))
-      (dom-set-html (dom-by-id \"modal-box\")
-        (str
-          \"<h3>\" (get $prod \"name\") \"</h3>\"
-          \"<div style='margin:16px 0'>\"
-          \"<div style='font-size:28px;font-weight:900;color:#6c5ce7;margin-bottom:8px'>\" (num-to-str (or (get $prod \"price\") 0)) \"원</div>\"
-          \"<div style='font-size:14px;color:#636e72'>재고: \" (num-to-str (or (get $prod \"stock\") 0)) \"개</div>\"
-          (if (not (nil? (get $prod \"description\")))
-            (str \"<div style='margin-top:12px;font-size:14px'>\" (get $prod \"description\") \"</div>\")
-            \"\")
-          \"</div>\"
-          \"<div class='modal-footer'>\"
-          \"<button class='btn btn-outline' onclick='closeModal(null)'>닫기</button>\"
-          \"<button class='btn btn-primary' onclick=\\\"addToCart('\" $pid \"')\\\">장바구니 추가</button>\"
-          \"</div>\"))
-      (dom-show (dom-by-id \"modal-bg\")))))
-
-;; ── 상품 등록 모달 ────────────────────────────────────────────────
-(defn show-add-product-modal []
-  (dom-set-html (dom-by-id \"modal-box\")
-    (str
-      \"<h3>상품 등록</h3>\"
-      \"<div class='form-group'><label>상품명 *</label><input id='p-name' placeholder='상품명을 입력하세요'></div>\"
-      \"<div class='form-group'><label>가격 (원) *</label><input id='p-price' type='number' placeholder='0'></div>\"
-      \"<div class='form-group'><label>재고 수량</label><input id='p-stock' type='number' placeholder='0' value='0'></div>\"
-      \"<div class='form-group'><label>설명</label><textarea id='p-desc' rows='3' placeholder='상품 설명'></textarea></div>\"
-      \"<div class='modal-footer'>\"
-      \"<button class='btn btn-outline' onclick='closeModal(null)'>취소</button>\"
-      \"<button class='btn btn-primary' onclick='submitProduct()'>등록</button>\"
-      \"</div>\"))
-  (dom-show (dom-by-id \"modal-bg\")))
-
-;; ── 재고 수정 모달 ────────────────────────────────────────────────
-(defn show-stock-edit-modal [$pid $name]
-  (dom-set-html (dom-by-id \"modal-box\")
-    (str
-      \"<h3>재고 수정: \" $name \"</h3>\"
-      \"<div class='form-group'><label>새 재고 수량</label><input id='stock-qty' type='number' placeholder='0'></div>\"
-      \"<div class='modal-footer'>\"
-      \"<button class='btn btn-outline' onclick='closeModal(null)'>취소</button>\"
-      \"<button class='btn btn-primary' onclick=\\\"submitStock('\" $pid \"')\\\">수정</button>\"
-      \"</div>\"))
-  (dom-show (dom-by-id \"modal-bg\")))
-
-;; ── 액션들 ───────────────────────────────────────────────────────
-(defn do-add-to-cart [$pid]
-  (let [[$res (api-post \"/shop/cart/items\" {:productId $pid :qty 1})]]
-    (if (get $res \"ok\")
-      (show-toast \"장바구니에 추가되었습니다 🛒\")
-      (show-toast \"장바구니 추가 실패\")))
-  (dom-hide (dom-by-id \"modal-bg\")))
-
-(defn do-remove-from-cart [$pid]
-  (let [[$res (api-delete (str \"/shop/cart/items/\" $pid))]]
-    (load-user-cart)))
-
-(defn do-checkout []
-  (let [[$cart (get $state \"cart\")]
-        [$items (get $cart \"items\")]
-        [$total (get $cart \"total\")]]
-    (if (= (length $items) 0)
-      (show-toast \"장바구니가 비어있습니다\")
-      (let [[$res (api-post \"/shop/orders\" {:items $items :total $total})]]
-        (if (get $res \"ok\")
-          (do
-            (show-toast \"주문이 완료되었습니다! ✅\")
-            (load-user-orders))
-          (show-toast \"주문 실패\"))))))
-
-(defn do-submit-product []
-  (let [[$name  (dom-val (dom-by-id \"p-name\"))]
-        [$price (str-to-num (dom-val (dom-by-id \"p-price\")))]
-        [$stock (str-to-num (dom-val (dom-by-id \"p-stock\")))]
-        [$desc  (dom-val (dom-by-id \"p-desc\"))]]
-    (if (= (length $name) 0)
-      (show-toast \"상품명을 입력하세요\")
-      (let [[$res (api-post \"/shop/products\" {:name $name :price $price :stock $stock :description $desc})]]
-        (if (get $res \"ok\")
-          (do
-            (dom-hide (dom-by-id \"modal-bg\"))
-            (show-toast \"상품이 등록되었습니다 ✅\")
-            (load-admin-products))
-          (show-toast \"상품 등록 실패\"))))))
-
-(defn do-delete-product [$pid]
-  (when (browser-confirm \"정말 삭제하시겠습니까?\")
-    (let [[$res (api-delete (str \"/shop/products/\" $pid))]]
-      (if (get $res \"ok\")
-        (do (show-toast \"삭제되었습니다\") (load-admin-products))
-        (show-toast \"삭제 실패\")))))
-
-(defn do-change-order-status [$oid $status]
-  (when (not (= $status \"\"))
-    (let [[$res (api-put (str \"/shop/orders/\" $oid \"/status\") {:status $status})]]
-      (if (get $res \"ok\")
-        (do (show-toast (str \"상태 변경: \" $status)) (load-admin-orders))
-        (show-toast \"상태 변경 실패\")))))
-
-(defn do-submit-stock [$pid]
-  (let [[$qty (str-to-num (dom-val (dom-by-id \"stock-qty\")))]
-        [$res (api-put (str \"/shop/products/\" $pid) {:stock $qty})]]
-    (if (get $res \"ok\")
-      (do (dom-hide (dom-by-id \"modal-bg\")) (show-toast \"재고 수정 완료\") (load-admin-stock))
-      (show-toast \"재고 수정 실패\"))))
-
-;; ── 알림 ─────────────────────────────────────────────────────────
-(defn show-toast [$msg]
-  (let [[$el (dom-by-id \"toast\")]]
-    (dom-set-text $el $msg)
-    (dom-add-class $el \"show\")
-    (browser-timeout 2500 \"hide-toast\")))
-
-(defn hide-toast []
-  (dom-remove-class (dom-by-id \"toast\") \"show\"))
-
-;; ── 실행 ─────────────────────────────────────────────────────────
-(init)
-
-</script>
-
-<script>
-function doLogin() {
-  var next = encodeURIComponent(location.href);
-  location.href = 'https://admin.akl.kr/login?next=' + next;
-}
-function doLogout() {
-  localStorage.removeItem('akl_token');
-  document.cookie = 'akl_token=;path=/;max-age=0;domain=.akl.kr';
-  location.reload();
-}
-function showAdminTab(tab, el) {
-  document.querySelectorAll('.sidebar-item').forEach(function(e){e.classList.remove('active');});
-  el.classList.add('active');
-  var titles = {dashboard:'대시보드',products:'상품관리',orders:'주문관리',stock:'재고현황'};
-  document.getElementById('admin-tab-title').textContent = titles[tab] || tab;
-  FreeLang.evaluate('(show-admin-tab-content \"' + tab + '\")');
-}
-function showUserTab(tab, el) {
-  document.querySelectorAll('.tab-btn').forEach(function(e){e.classList.remove('active');});
-  el.classList.add('active');
-  FreeLang.evaluate('(show-user-tab-content \"' + tab + '\")');
-}
-function closeModal(e) {
-  if (!e || e.target === document.getElementById('modal-bg')) {
-    document.getElementById('modal-bg').classList.add('hidden');
-  }
-}
-function showProductModal() { FreeLang.evaluate('(show-add-product-modal)'); }
-function showProductDetail(pid) { FreeLang.evaluate('(show-product-detail-modal \"' + pid + '\")'); }
-function showStockModal(pid, name) { FreeLang.evaluate('(show-stock-edit-modal \"' + pid + '\" \"' + name + '\")'); }
-function addToCart(pid) { FreeLang.evaluate('(do-add-to-cart \"' + pid + '\")'); }
-function removeFromCart(pid) { FreeLang.evaluate('(do-remove-from-cart \"' + pid + '\")'); }
-function checkoutCart() { FreeLang.evaluate('(do-checkout)'); }
-function submitProduct() { FreeLang.evaluate('(do-submit-product)'); }
-function deleteProduct(pid) { FreeLang.evaluate('(do-delete-product \"' + pid + '\")'); }
-function changeOrderStatus(oid, status) { FreeLang.evaluate('(do-change-order-status \"' + oid + '\" \"' + status + '\")'); }
-function submitStock(pid) { FreeLang.evaluate('(do-submit-stock \"' + pid + '\")'); }
-</script>
-</body></html>"))
-
-;; ── 인덱스 핸들러 ───────────────────────────────────────────────
-(defn handle-index [$req]
-  (server-html (build-html)))
-
-; Phase Y-3 함수 (라우트 등록 이전에 정의)
-(defn handle-api-debug [$req]
-  (server-json {:status "ok" :message "Y-3 엔드포인트 작동중"}))
-
-(defn handle-error-trigger [$req]
-  (+ $undefined-test-var 100))
-
-;; Phase Y-3 라우트
-(server-get    "/api/debug"               "handle-api-debug")
-(server-get    "/test/error-trigger"      "handle-error-trigger")
-
-;; ── 라우트 등록 ─────────────────────────────────────────────────
-(server-get    "/browser.js"              "handle-browser-js")
-(server-get    "/health"                  "handle-health")
-(server-get    "/api/me"                  "handle-me")
-(server-get    "/api/shop/products"       "handle-public-products")
-(server-get    "/api/shop/products/:id"   "handle-get-product")
-(server-post   "/api/shop/products"       "handle-create-product")
-(server-put    "/api/shop/products/:id"   "handle-update-product")
-
-(server-delete "/api/shop/products/:id"   "handle-delete-product")
-(server-get    "/api/shop/cart"           "handle-get-cart")
-(server-post   "/api/shop/cart/items"     "handle-add-to-cart")
-(server-delete "/api/shop/cart/items/:productId" "handle-remove-from-cart")
-(server-get    "/api/shop/orders/all"     "handle-list-all-orders")
-(server-get    "/api/shop/orders"         "handle-list-orders")
-(server-post   "/api/shop/orders"         "handle-create-order")
-(server-put    "/api/shop/orders/:id/status" "handle-order-status")
-(server-get    "/"                        "handle-index")
-
-(println (str "[akl-shop] port=" PORT " started"))
+(println (str "[akl-shop] port=" PORT " db=sqlite"))
 (server-start PORT)
