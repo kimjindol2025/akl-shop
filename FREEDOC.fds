@@ -1,20 +1,26 @@
 FREEDOC {
-  version: 1
-  spec: "2026-05"
+  version: 2
+  entry: app/server.fl
 }
-
 IDENTITY {
-  what: akl-shop
-  domain: akl-platform
-  lang: nodejs
+  what: akl_shop
+  domain: akl_platform
+  lang: freelang_v11
+  purpose: internal_shop_no_pg
 }
-
 POSITION {
-  status: in_progress
-  current: production
+  status: done
+  stage: "production"
+  current: product_order_cart
+  next: [pg_integration, coupon]
+  note: "내부 운영용 쇼핑몰. 상품·장바구니·주문 (PG 미포함). port 39020"
 }
-
 MAP {
-  entry: index.js
+  entry: app/server.fl
+  lib: ../akl-lib
 }
-
+FIXED {
+  port: 39020
+  db: sqlite
+  pg: not_integrated
+}
